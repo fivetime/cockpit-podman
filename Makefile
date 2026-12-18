@@ -3,7 +3,7 @@ PACKAGE_NAME := $(shell awk '/"name":/ {gsub(/[",]/, "", $$2); print $$2}' packa
 RPM_NAME := cockpit-$(PACKAGE_NAME)
 VERSION := $(shell T=$$(git describe 2>/dev/null) || T=1; echo $$T | tr '-' '.')
 ifeq ($(TEST_OS),)
-TEST_OS = fedora-44
+TEST_OS = fedora-45
 endif
 export TEST_OS
 TARFILE=$(RPM_NAME)-$(VERSION).tar.xz
@@ -55,12 +55,13 @@ all: $(DIST_TEST)
 COCKPIT_REPO_FILES = \
 	pkg/lib \
 	test/common \
+	tools/node-archive \
 	tools/node-modules \
 	tools/build-debian-copyright \
 	$(NULL)
 
 COCKPIT_REPO_URL = https://github.com/cockpit-project/cockpit.git
-COCKPIT_REPO_COMMIT = 35a30182a213ea1490563b7ec36aa8b9f201d51e # 369 + 76 commits
+COCKPIT_REPO_COMMIT = f4bfe6a3d29bda073bc9fe774f0f9c574f83f8dc # 375 + 6 commits
 
 $(COCKPIT_REPO_FILES): $(COCKPIT_REPO_STAMP)
 COCKPIT_REPO_TREE = '$(strip $(COCKPIT_REPO_COMMIT))^{tree}'
@@ -110,7 +111,7 @@ $(SPEC): packaging/$(SPEC).in $(DIST_TEST)
 	awk -v p="$$provides" '{gsub(/%{VERSION}/, "$(VERSION)"); gsub(/%{NPM_PROVIDES}/, p)}1' $< > $@
 
 packaging/arch/PKGBUILD: packaging/arch/PKGBUILD.in
-	sed 's/VERSION/$(VERSION)/; s/SOURCE/$(TARFILE)/' $< > $@
+	sed 's/VERSION/$(VERSION)/; s/SOURCE/$(TARFILE)/; s/NODE_CACHE/$(NODE_CACHE)/;' $< > $@
 
 packaging/debian/changelog: packaging/debian/changelog.in
 	sed 's/VERSION/$(VERSION)/' $< > $@
@@ -167,7 +168,7 @@ $(TARFILE): $(DIST_TEST) $(SPEC) packaging/arch/PKGBUILD packaging/debian/change
 		packaging/arch/PKGBUILD packaging/debian/changelog packaging/debian/copyright dist/
 
 $(NODE_CACHE): $(NODE_MODULES_TEST)
-	tools/node-modules runtime-tar $(NODE_CACHE)
+	XZ_OPT=$${XZ_OPT--e} tools/node-archive --check-arch-independent --xz -o '$@'
 
 node-cache: $(NODE_CACHE)
 

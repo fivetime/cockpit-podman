@@ -22,8 +22,10 @@ import cockpit from 'cockpit';
 import { EmptyStatePanel } from "cockpit-components-empty-state.tsx";
 import { ListingPanel } from 'cockpit-components-listing-panel';
 import { ListingTable } from "cockpit-components-table";
+import { compare_versions } from 'cockpit-version';
 import * as machine_info from 'machine-info';
 
+import AutoUpdateModal from './AutoUpdateModal.jsx';
 import ContainerCheckpointModal from './ContainerCheckpointModal.jsx';
 import ContainerCommitModal from './ContainerCommitModal.jsx';
 import ContainerDeleteModal from './ContainerDeleteModal.jsx';
@@ -319,8 +321,18 @@ const localize_health = (state) => {
     return null;
 };
 
-const ContainerOverActions = ({ handlePruneUnusedContainers, unusedContainers }) => {
+const ContainerOverActions = ({ canAutoUpdate, handleAutoUpdate, handlePruneUnusedContainers, unusedContainers }) => {
     const actions = [
+        ...(canAutoUpdate
+            ? [
+                <DropdownItem key="auto-update"
+                      id="auto-update-button"
+                      component="button"
+                      onClick={() => handleAutoUpdate()}>
+                    {_("Auto update")}
+                </DropdownItem>
+            ]
+            : []),
         <DropdownItem key="prune-unused-containers"
                             id="prune-unused-containers-button"
                             component="button"
@@ -419,6 +431,11 @@ class Containers extends React.Component {
                     )}
                 </utils.PodmanInfoContext.Consumer>);
     }
+
+    autoUpdate = (users) => {
+        const Dialogs = this.context;
+        Dialogs.show(<AutoUpdateModal users={users} />);
+    };
 
     renderRow(containersStats, container, localImages) {
         const containerStats = containersStats[container.key];
@@ -889,6 +906,14 @@ class Containers extends React.Component {
             nonIntermediateImages = localImages.filter(img => img.Index !== "");
         }
 
+        // Podman auto update support through REST API was introduced in v6.2.0
+        // Only offer connected owners which have auto update containers
+        const autoUpdateUsers = compare_versions(this.props.version, '6.2.0') >= 0
+            ? this.props.users.filter(u => u.con &&
+                Object.values(this.props.containers ?? {}).some(container =>
+                    container.uid === u.uid && container.Config?.Labels?.["io.containers.autoupdate"]))
+            : [];
+
         const filterRunning = (
             <Toolbar>
                 <ToolbarContent className="containers-containers-toolbarcontent">
@@ -918,7 +943,7 @@ class Containers extends React.Component {
                         </Button>
                     </ToolbarItem>
                     <ToolbarItem>
-                        <ContainerOverActions unusedContainers={unusedContainers} handlePruneUnusedContainers={this.onOpenPruneUnusedContainersDialog} />
+                        <ContainerOverActions canAutoUpdate={autoUpdateUsers.length > 0} handleAutoUpdate={() => this.autoUpdate(autoUpdateUsers)} unusedContainers={unusedContainers} handlePruneUnusedContainers={this.onOpenPruneUnusedContainersDialog} />
                     </ToolbarItem>
                 </ToolbarContent>
             </Toolbar>
@@ -987,7 +1012,7 @@ class Containers extends React.Component {
                                         if (section !== 'no-pod') {
                                             pod = pods[section];
                                             con = this.props.users.find(u => u.uid === pod.uid).con;
-                                            tableProps['aria-label'] = cockpit.format("Containers of pod $0", pod.Name);
+                                            tableProps['aria-label'] = cockpit.format(_("Containers of pod $0"), pod.Name);
                                             podStatus = pod.Status;
                                             isPodService = Boolean(pod.Labels?.PODMAN_SYSTEMD_UNIT);
                                             caption = pod.Name;

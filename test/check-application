@@ -136,6 +136,13 @@ class TestApplication(testlib.MachineCase):
                                                     ssh_port=m.ssh_port,
                                                     identity_file=m.identity_file)
 
+        # HACK: discard the stale pause process PID left behind by a previous rootless podman session.
+        if m.image == "debian-testing":
+            self.execute("""
+                uid=$(id -u)
+                rm -f /run/user/$uid/libpod/tmp/pause.pid
+                """, system=False)
+
         # Enable user service as well; copy our images (except cockpit/ws) from system
         self.execute("""
             systemctl --user stop podman.service
@@ -147,6 +154,13 @@ class TestApplication(testlib.MachineCase):
             """, system=False)
         self.addCleanup(self.execute, "podman rm --force --time 0 --all", system=False)
         self.addCleanup(self.execute, "podman pod rm --force --time 0 --all", system=False)
+
+        # HACK: Cleanup stale pause pid
+        if m.image == "debian-testing":
+            self.addCleanup(self.execute, """
+                uid=$(id -u)
+                rm -f /run/user/$uid/libpod/tmp/pause.pid
+                """, system=False)
 
         self.allow_journal_messages("/run.*/podman/podman: couldn't connect.*")
         self.allow_journal_messages(".*/run.*/podman/podman.*Connection reset by peer")
@@ -311,22 +325,38 @@ class TestApplication(testlib.MachineCase):
         m.write("/etc/containers/registries.conf.d/99-cockpit-podman-test.conf", REGISTRIES_CONF)
         m.execute("systemctl stop podman.service")
 
-    def createQuadlet(self, name: str, podName: str | None = None, containerName: str | None = None,
-                      *, auth: bool = False, autostart: bool = True) -> None:
+    def buildImage(self, image_name: str, size: int, *, auth: bool, from_name: str = 'scratch') -> None:
+        temp_dir = self.machine.execute(f"""
+            set -eu
+            D=$(mktemp -d -p {self.vm_tmpdir})
+            # Allow admin to read the created directory, mktemp by default creates it unreadable for other users
+            chmod 755 $D
+            truncate -s {size}M $D/test.img
+            printf 'FROM {from_name}\\nCOPY test.img /\\n' > $D/Containerfile
+            echo $D
+        """).strip()
+        self.execute(f"podman build -t {image_name} {temp_dir}", system=auth)
+
+    def createQuadlet(self, name: str, podName: str | None = None,
+                      containerName: str | None = None, image: str =
+                      IMG_BUSYBOX, *, auth: bool = False, autostart: bool =
+                      True, autoupdate: str | None = None) -> None:
         pod_option = f'Pod={podName}.pod' if podName else ''
         containername_option = f'ContainerName={containerName}' if containerName else ''
         stop_timeout = 'StopTimeout=0' if self.machine.image not in ['rhel-8-10'] else ''
+        autoupdate_option = f'AutoUpdate={autoupdate}' if autoupdate else ''
         quadlet = f"""
 [Unit]
 Description=Podman - {name}
 After=local-fs.target
 
 [Container]
-Image={IMG_BUSYBOX}
+Image={image}
 Exec=sleep infinity
 {containername_option}
 {pod_option}
 {stop_timeout}
+{autoupdate_option}
 
 [Install]
 WantedBy=multi-user.target default.target
@@ -1393,18 +1423,6 @@ Yaml={name}.yaml
 
         self.setupRegistry()
 
-        def buildImage(image_name: str, size: int, *, auth: bool) -> None:
-            temp_dir = self.machine.execute(f"""
-                set -eu
-                D=$(mktemp -d -p {self.vm_tmpdir})
-                # Allow admin to read the created directory, mktemp by default creates it unreadable for other users
-                chmod 755 $D
-                truncate -s {size}M $D/test.img
-                printf 'FROM scratch\\nCOPY test.img /\\n' > $D/Containerfile
-                echo $D
-            """).strip()
-            self.execute(f"podman build -t {image_name} {temp_dir}", system=auth)
-
         def getImageSize(image_name: str, *, system: bool = True) -> float:
             image_sel = self.getImageSelector(image_name, system=system)
             return float(b.text(f"{image_sel} td[data-label='Disk space']").replace(' MB', ''))
@@ -1412,11 +1430,11 @@ Yaml={name}.yaml
         image1 = "localhost:5000/test-image:1"
 
         # build update and push it
-        buildImage(image1, 50, auth=True)
+        self.buildImage(image1, 50, auth=True)
         self.execute(f"podman push {image1}; podman rmi {image1}", system=True)
 
         # build image which we try to pull
-        buildImage(image1, 1, auth=True)
+        self.buildImage(image1, 1, auth=True)
         image1_sha = self.execute(f"podman inspect --format '{{{{.Id}}}}' {image1}", system=True).strip()
 
         self.login()
@@ -1445,21 +1463,21 @@ Yaml={name}.yaml
         image1 = "localhost:5000/test-image:1"
 
         # build update and push it
-        buildImage(image1, 25, auth=False)
+        self.buildImage(image1, 25, auth=False)
         self.execute(f"podman push {image1}; podman rmi {image1}", system=False)
 
         # build image which we try to pull
-        buildImage(image1, 1, auth=False)
+        self.buildImage(image1, 1, auth=False)
         image1_sha = self.execute(f"podman inspect --format '{{{{.Id}}}}' {image1}", system=False).strip()
 
         image2 = "localhost:5000/test-image:2"
 
         # build update and push it
-        buildImage(image2, 50, auth=False)
+        self.buildImage(image2, 50, auth=False)
         self.execute(f"podman push {image2}; podman rmi {image2}", system=False)
 
         # build image which we try to pull
-        buildImage(image2, 10, auth=False)
+        self.buildImage(image2, 10, auth=False)
         image2_sha = self.execute(f"podman inspect --format '{{{{.Id}}}}' {image2}", system=False).strip()
 
         b.wait_in_text("#containers-images", f"{self.user_images_count + 2} images")
@@ -1486,6 +1504,17 @@ Yaml={name}.yaml
         b.wait_in_text("#containers-images", f"{self.user_images_count + 4} images")
         self.assertEqual(image1_size, image1_size)
         self.assertEqual(image2_size, image2_size)
+
+    def clearTerminal(self) -> None:
+        b = self.browser
+        b.wait_in_text(".pf-m-expanded .xterm-accessibility-tree", "/ # ")
+        b.focus(".pf-m-expanded .xterm-helper-textarea")
+        b.key("Enter")
+        b.wait_text(".pf-m-expanded .xterm-accessibility-tree > div:nth-child(2)", "/ # ")
+        b.input_text("clear")
+        b.key("Enter")
+        b.wait_not_in_text(".pf-m-expanded .xterm-accessibility-tree > div:nth-child(2)", "/ #")
+        b.wait_text(".pf-m-expanded .xterm-accessibility-tree > div:nth-child(1)", "/ # ")
 
     def testLifecycleOperationsUser(self) -> None:
         self._testLifecycleOperations(auth=False)
@@ -1626,12 +1655,7 @@ Yaml={name}.yaml
         # WebGL2 is not supported in firefox headless mode
         if b.browser != "firefox":
             b.wait_text(".pf-m-expanded .pf-v6-c-empty-state", "Container is not running")
-            b.wait_in_text(".pf-m-expanded .xterm-accessibility-tree", "/ # ")
-            b.focus(".pf-m-expanded .xterm-helper-textarea")
-            b.input_text("clear")
-            b.key("Enter")
-            b.wait_not_in_text(".pf-m-expanded .xterm-accessibility-tree", "clear")
-            b.wait_text(".pf-m-expanded .xterm-accessibility-tree > div:nth-child(1)", "/ # ")
+            self.clearTerminal()
             b.input_text('echo hello')
             b.key("Enter")
             b.wait_text(".pf-m-expanded .xterm-accessibility-tree > div:nth-child(2)", "hello")
@@ -2074,6 +2098,10 @@ Yaml={name}.yaml
         b.click('.publish-port-form .btn-add')
         b.set_input_text('#run-image-dialog-publish-8-container-port', '4003')
         b.set_input_text('#run-image-dialog-publish-8-host-port', '4003')
+        b.click('.publish-port-form .btn-add')
+        b.set_input_text('#run-image-dialog-publish-9-host-port', '6053')
+        b.set_input_text('#run-image-dialog-publish-9-container-port', '5053')
+        b.set_val('#run-image-dialog-publish-9-protocol', "tcp,udp")
 
         # Configure more env
         b.click('.env-form .btn-add')
@@ -2187,6 +2215,8 @@ Yaml={name}.yaml
         b.wait_in_text(ports_sel, '127.0.0.2:')
         b.wait_in_text(ports_sel, ' \u2192 8001/tcp')
         b.wait_in_text(ports_sel, '0.0.0.0:4000-4003 \u2192 4000-4003/tcp')
+        b.wait_in_text(ports_sel, '0.0.0.0:6053 \u2192 5053/tcp')
+        b.wait_in_text(ports_sel, '0.0.0.0:6053 \u2192 5053/udp')
         b.wait_not_in_text(ports_sel, '7001/tcp')
 
         ports = self.execute("podman inspect --format '{{.NetworkSettings.Ports}}' busybox-with-tty", system=auth)
@@ -2195,6 +2225,8 @@ Yaml={name}.yaml
         self.assertIn('5001/udp:[{127.0.0.1 6001}]', ports)
         self.assertIn('8001/tcp:[{', ports)
         self.assertIn('9001/tcp:[{127.0.0.2 ', ports)
+        self.assertRegex(ports, r'5053/tcp:\[{(0.0.0.0)? 6053}\]')
+        self.assertRegex(ports, r'5053/udp:\[{(0.0.0.0)? 6053}\]')
         self.assertNotIn('7001/tcp', ports)
 
         env_select = f'{container_sel} + tr .container-integration-envs'
@@ -2312,12 +2344,7 @@ Yaml={name}.yaml
         b.click(".pf-m-expanded button:contains('Console')")
         # WebGL2 is not supported in firefox headless mode
         if b.browser != "firefox":
-            b.wait_in_text(".pf-m-expanded .xterm-accessibility-tree", "/ # ")
-            b.focus(".pf-m-expanded .xterm-helper-textarea")
-            b.input_text("clear")
-            b.key("Enter")
-            b.wait_not_in_text(".pf-m-expanded .xterm-accessibility-tree", "clear")
-            b.wait_text(".pf-m-expanded .xterm-accessibility-tree > div:nth-child(1)", "/ # ")
+            self.clearTerminal()
             b.input_text("echo hello")
             b.key("Enter")
             b.wait_text(".pf-m-expanded .xterm-accessibility-tree > div:nth-child(2)", "hello")
@@ -2748,7 +2775,7 @@ Yaml={name}.yaml
         b.set_input_text('#run-image-healthcheck-timeout input', '35')
         b.set_input_text('#run-image-healthcheck-start-period input', '5')
         b.click('#run-image-healthcheck-retries .pf-v6-c-input-group__item:nth-child(1) button')
-        b.wait_val("#run-image-healthcheck-retries input", 2)
+        b.wait_val("#run-image-healthcheck-retries input", "2")
         if auth:
             b.assert_pixels('.pf-v6-c-modal-box', "healthcheck-modal", skip_layouts=["rtl"])
         b.click('.pf-v6-c-modal-box__footer #create-image-create-run-btn')
@@ -3015,6 +3042,10 @@ Yaml={name}.yaml
         b.set_input_text("#rename-dialog-container-name", "")
         b.wait_in_text("#commit-dialog-image-name-helper", "Container name is required")
         b.set_input_text("#rename-dialog-container-name", "banana???")
+        b.wait_in_text("#commit-dialog-image-name-helper", "Name can only contain letters, numbers")
+        b.set_input_text("#rename-dialog-container-name", "")
+        b.wait_in_text("#commit-dialog-image-name-helper", "Container name is required")
+        b.set_input_text("#rename-dialog-container-name", r"foo\bar")
         b.wait_in_text("#commit-dialog-image-name-helper", "Name can only contain letters, numbers")
 
         b.set_input_text("#rename-dialog-container-name", container_name_new)
@@ -3421,27 +3452,25 @@ Yaml={name}.yaml
         b.wait_not_present(f'#table-no-pod tr[data-row-id="{data_row_id}"]')
         self.waitRestart("quak", old_start, auth=system, check=False)
 
-        # Quadlet pod support was introduced in podman 5.0.0
-        if self.podman_version() >= (5, 0, 0):
-            podName = "homeassistant"
-            self.createQuadletPod(podName, auth=system)
-            self.createQuadlet("zigbee", containerName="zigbee", podName=podName, auth=system)
-            self.waitPodRow(podName, present=True)
-            containerId = self.execute("podman inspect --format '{{.Id}}' zigbee", system=system).strip()
-            self.waitPodContainer("homeassistant", [{"name": "zigbee", "image": IMG_BUSYBOX,
-                                  "command": "sleep infinity", "state": "Running", "id": containerId}],
-                                  system=system)
+        podName = "homeassistant"
+        self.createQuadletPod(podName, auth=system)
+        self.createQuadlet("zigbee", containerName="zigbee", podName=podName, auth=system)
+        self.waitPodRow(podName, present=True)
+        containerId = self.execute("podman inspect --format '{{.Id}}' zigbee", system=system).strip()
+        self.waitPodContainer("homeassistant", [{"name": "zigbee", "image": IMG_BUSYBOX,
+                              "command": "sleep infinity", "state": "Running", "id": containerId}],
+                              system=system)
 
-            # Cannot create a container in a pod
-            b.wait_not_present(".create-container-in-pod")
+        # Cannot create a container in a pod
+        b.wait_not_present(".create-container-in-pod")
 
-            # Quadlet pods are shown as a service group
-            b.wait_text("#table-homeassistant .pf-v6-c-card__header .ct-badge-service", "service")
+        # Quadlet pods are shown as a service group
+        b.wait_text("#table-homeassistant .pf-v6-c-card__header .ct-badge-service", "service")
 
-            self.performPodAction("homeassistant", "system" if system else "user", "Stop")
-            self.waitPodContainer("homeassistant", [{"name": "zigbee", "image": IMG_BUSYBOX,
-                                  "command": "", "state": "Exited", "id": "zigbee.service"}],
-                                  system=system)
+        self.performPodAction("homeassistant", "system" if system else "user", "Stop")
+        self.waitPodContainer("homeassistant", [{"name": "zigbee", "image": IMG_BUSYBOX,
+                              "command": "", "state": "Exited", "id": "zigbee.service"}],
+                              system=system)
 
         self.toggleExpandedContainer(service_name, system=system)
 
@@ -3456,12 +3485,27 @@ Yaml={name}.yaml
             b.wait_js_cond(f'window.location.hash === "#/{service_name}.service?owner=user"')
         b.wait_js_cond('window.location.pathname === "/system/services"')
 
-        # Logs page link integration
         if system:
             b.go("/podman")
             b.enter_page("/podman")
             b.wait_visible("#app")
 
+            self.waitPodContainer("homeassistant", [{"name": "zigbee", "image": IMG_BUSYBOX,
+                                  "command": "", "state": "Exited", "id": "zigbee.service"}],
+                                  system=system)
+
+            # Dropping privileges does not raise an assertion failure and cleans up superuser containers
+            # Before cockpit 340 the services page (still loaded) crashes on the superuser change, see
+            # https://github.com/cockpit-project/cockpit/commit/ac0558c7d
+            if not self.system_before(340):
+                b.drop_superuser()
+                b.wait_text('#containers-containers .pf-v6-c-empty-state', 'No containers')
+
+                b.become_superuser()
+                self.waitContainerRow(service_name)
+                self.toggleExpandedContainer(service_name, system=system)
+
+            # Logs page link integration
             b.click(".pf-m-expanded button:contains('Logs')")
             b.click(f"#containers-containers tbody button:contains('View {service_name}.service logs')")
             b.switch_to_top()
@@ -3475,75 +3519,73 @@ Yaml={name}.yaml
         self.execute(f"{systemctl_cmd} stop quak.service", system=system)
         b.wait(lambda: self.getContainerAttr("quak", "State", "", system=system) in NOT_RUNNING)
 
-        # Quadlet pod support was introduced in podman 5.0.0
-        if self.podman_version() >= (5, 0, 0):
-            # Filtering supports services
-            self.createQuadletPod("immich", podName="media", auth=system)
-            self.createQuadlet("fancydb", containerName="database", podName="immich", auth=system)
-            self.waitPodRow("media", present=True)
-            containerId = self.execute("podman inspect --format '{{.Id}}' database", system=system).strip()
+        # Filtering supports services
+        self.createQuadletPod("immich", podName="media", auth=system)
+        self.createQuadlet("fancydb", containerName="database", podName="immich", auth=system)
+        self.waitPodRow("media", present=True)
+        containerId = self.execute("podman inspect --format '{{.Id}}' database", system=system).strip()
+        self.waitPodContainer("media", [{"name": "database", "image": IMG_BUSYBOX,
+                              "command": "sleep infinity", "state": "Running", "id": containerId}],
+                              system=system)
+
+        # Can restart a pod, a pod has no StartedAt so we watch if the container inside it restarts
+        old_start = self.getStartTime("database", auth=system)
+        self.performPodAction("media", "system" if system else "user", "Restart")
+        self.waitRestart("database", old_start, auth=system, check=False)
+
+        # Shows filtering on systemd unit
+        b.set_input_text('#containers-filter input', 'nothing')
+        self.waitContainerRow("database", present=False)
+        b.set_input_text('#containers-filter input', 'fancydb.service')
+        self.waitContainerRow("database", present=True)
+
+        # Filter still recognises the container name
+        b.set_input_text('#containers-filter input', 'nothing')
+        self.waitContainerRow("database", present=False)
+        b.set_input_text('#containers-filter input', 'database')
+        self.waitContainerRow("database", present=True)
+
+        # Filtering also works for pods
+        b.set_input_text('#containers-filter input', 'nothing')
+        self.waitPodRow("media", present=False)
+        b.set_input_text('#containers-filter input', 'immich-pod.service')
+        self.waitPodRow("media", present=True)
+        # Reset filtering
+        b.set_input_text('#containers-filter input', '')
+
+        # Stopping a container in a pod still shows them in the same pod group
+        self.performContainerAction("database", "Stop", system=system)
+        self.waitPodContainer("media", [{"name": "database", "image": IMG_BUSYBOX,
+                              "command": "", "state": "Exited", "id": "fancydb.service"}],
+                              system=system)
+
+        # An identical named pod should not cause confusion in the UI
+        if system:
+            self.createQuadletPod("immich", podName="media", auth=False)
+            self.createQuadlet("fancydb", containerName="database", podName="immich", auth=False)
+            b.wait_visible('#pod-media-user-action-toggle')
+            containerId = self.execute("podman inspect --format '{{.Id}}' database", system=False).strip()
             self.waitPodContainer("media", [{"name": "database", "image": IMG_BUSYBOX,
                                   "command": "sleep infinity", "state": "Running", "id": containerId}],
-                                  system=system)
+                                  system=False)
 
-            # Can restart a pod, a pod has no StartedAt so we watch if the container inside it restarts
-            old_start = self.getStartTime("database", auth=system)
-            self.performPodAction("media", "system" if system else "user", "Restart")
-            self.waitRestart("database", old_start, auth=system, check=False)
-
-            # Shows filtering on systemd unit
-            b.set_input_text('#containers-filter input', 'nothing')
-            self.waitContainerRow("database", present=False)
-            b.set_input_text('#containers-filter input', 'fancydb.service')
-            self.waitContainerRow("database", present=True)
-
-            # Filter still recognises the container name
-            b.set_input_text('#containers-filter input', 'nothing')
-            self.waitContainerRow("database", present=False)
-            b.set_input_text('#containers-filter input', 'database')
-            self.waitContainerRow("database", present=True)
-
-            # Filtering also works for pods
-            b.set_input_text('#containers-filter input', 'nothing')
-            self.waitPodRow("media", present=False)
-            b.set_input_text('#containers-filter input', 'immich-pod.service')
-            self.waitPodRow("media", present=True)
-            # Reset filtering
-            b.set_input_text('#containers-filter input', '')
-
-            # Stopping a container in a pod still shows them in the same pod group
-            self.performContainerAction("database", "Stop", system=system)
+            self.performPodAction("media", "user", "Stop")
+            inactive_cmd = "systemctl --user is-active immich-pod.service"
+            self.execute(f'until [ $({inactive_cmd}) = inactive ]; do sleep 1; done',
+                         system=False)
+            # data-started-at="2025-10-13T14:21:51.387895622Z"
             self.waitPodContainer("media", [{"name": "database", "image": IMG_BUSYBOX,
                                   "command": "", "state": "Exited", "id": "fancydb.service"}],
-                                  system=system)
+                                  system=False)
 
-            # An identical named pod should not cause confusion in the UI
-            if system:
-                self.createQuadletPod("immich", podName="media", auth=False)
-                self.createQuadlet("fancydb", containerName="database", podName="immich", auth=False)
-                b.wait_visible('#pod-media-user-action-toggle')
-                containerId = self.execute("podman inspect --format '{{.Id}}' database", system=False).strip()
-                self.waitPodContainer("media", [{"name": "database", "image": IMG_BUSYBOX,
-                                      "command": "sleep infinity", "state": "Running", "id": containerId}],
-                                      system=False)
-
-                self.performPodAction("media", "user", "Stop")
-                inactive_cmd = "systemctl --user is-active immich-pod.service"
-                self.execute(f'until [ $({inactive_cmd}) = inactive ]; do sleep 1; done',
-                             system=False)
-                # data-started-at="2025-10-13T14:21:51.387895622Z"
-                self.waitPodContainer("media", [{"name": "database", "image": IMG_BUSYBOX,
-                                      "command": "", "state": "Exited", "id": "fancydb.service"}],
-                                      system=False)
-
-                self.performPodAction("media", "user", "Start")
-                self.execute(f'until [ $({inactive_cmd}) = active ]; do sleep 1; done',
-                             system=False)
-                b.wait_visible('#pod-media-user-action-toggle')
-                containerId = self.execute("podman inspect --format '{{.Id}}' database", system=False).strip()
-                self.waitPodContainer("media", [{"name": "database", "image": IMG_BUSYBOX,
-                                      "command": "", "state": "Running", "id": containerId}],
-                                      system=False)
+            self.performPodAction("media", "user", "Start")
+            self.execute(f'until [ $({inactive_cmd}) = active ]; do sleep 1; done',
+                         system=False)
+            b.wait_visible('#pod-media-user-action-toggle')
+            containerId = self.execute("podman inspect --format '{{.Id}}' database", system=False).strip()
+            self.waitPodContainer("media", [{"name": "database", "image": IMG_BUSYBOX,
+                                  "command": "", "state": "Running", "id": containerId}],
+                                  system=False)
 
         # Quadlet template does not show but an instance of it does.
         self.createQuadlet("hostapd@", containerName=None, auth=system, autostart=False)
@@ -3714,6 +3756,92 @@ ContainerName=guitarq1
 
             b.wait_in_text(f"{sel} + tr", "sleep infinity")
             b.wait_not_in_text(f"{sel} + tr", "systemd service")
+
+            # Podman auto update support through REST API was introduced in v6.2.0
+            # other users have no connection, so they cannot be auto updated
+            if self.podman_version() >= (6, 2, 0):
+                self.createQuadlet("test-auto-update", containerName="test-auto-update",
+                                   auth=True, autoupdate="local")
+
+                b.logout()
+                self.login_and_go("/podman")
+                b.wait_text("#containers-containers-owner", "systemadminguitarpianoAll")
+                self.waitContainerRow("test-auto-update")
+
+                b.click("#containers-actions-dropdown")
+                b.click("#auto-update-button")
+                b.wait_in_text(".pf-v6-c-modal-box__body tbody td[data-label=Status]", "Up to date")
+
+                # only the system user has auto update containers, so no owner selection
+                b.wait_not_present("#auto-update-dialog-owner-guitar")
+                b.wait_not_present("#auto-update-dialog-owner-piano")
+
+    @testlib.skipImage("no quadlet support", "rhel-8-10")
+    def testAutoUpdateSystem(self) -> None:
+        self._autoUpdate(auth=True)
+
+    @testlib.skipImage("no quadlet support", "rhel-8-10")
+    def testAutoUpdateUser(self) -> None:
+        self._autoUpdate(auth=False)
+
+    def _autoUpdate(self, *, auth: bool) -> None:
+        b = self.browser
+
+        # setup for image building
+        self.setupRegistry()
+
+        self.login(system=auth)
+
+        # No auto update containers, menu item hidden
+        b.click("#containers-actions-dropdown")
+        b.wait_visible("#prune-unused-containers-button")
+        b.wait_not_present("#auto-update-button")
+
+        b.click("#containers-actions-dropdown")
+        b.wait_not_present(".pf-v6-c-menu")
+
+        # build & push initial image
+        image1 = "localhost:5000/test-auto-update:1"
+        self.buildImage(image1, 1, auth=auth, from_name=IMG_BUSYBOX)
+        self.execute(f"podman push {image1}; podman rmi {image1}", system=auth)
+
+        # start a quadlet with auto-update configuration
+        service_name = "test-auto-update"
+        self.createQuadlet(service_name, containerName=service_name, image=image1,
+                           auth=auth, autoupdate='registry')
+
+        self.waitContainerRow(service_name)
+        b.click("#containers-actions-dropdown")
+
+        # Podman auto update support through REST API was introduced in v6.2.0
+        if self.podman_version() < (6, 2, 0):
+            b.wait_visible("#prune-unused-containers-button")
+            b.wait_not_present("#auto-update-button")
+            return
+
+        # check that there is an auto-update container, but status up to date
+        b.click("button:contains('Auto update')")
+        b.wait_in_text(".pf-v6-c-modal-box__body tbody td[data-label=Status]", "Up to date")
+
+        b.click(".pf-v6-c-modal-box button:contains('Close')")
+        b.wait_not_present(".pf-v6-c-modal-box__body")
+
+        # build and push an updated image
+        self.buildImage(image1, 50, auth=auth, from_name=IMG_BUSYBOX)
+        self.execute(f"podman push {image1}; podman rmi {image1}", system=auth)
+
+        # check that an update is available
+        b.click("#containers-actions-dropdown")
+        b.click("button:contains('Auto update')")
+
+        b.wait_in_text(".pf-v6-c-modal-box__body tbody td[data-label=Status]", "Update available")
+
+        # run the update and check completion
+        b.click(".pf-v6-c-modal-box button:contains('Update')")
+        b.wait_in_text(".pf-v6-c-modal-box__body tbody td[data-label=Status]", "Updated")
+
+        b.click(".pf-v6-c-modal-box button:contains('Close')")
+        b.wait_not_present(".pf-v6-c-modal-box__body")
 
 
 if __name__ == '__main__':

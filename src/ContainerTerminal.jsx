@@ -57,7 +57,6 @@ class ContainerTerminal extends React.Component {
         this.term = new Terminal({
             cols: 80,
             rows: 24,
-            screenKeys: true,
             cursorBlink: true,
             fontSize: 12,
             fontFamily: 'Menlo, Monaco, Consolas, monospace',
@@ -99,7 +98,7 @@ class ContainerTerminal extends React.Component {
         const padding = 24 * 4 + 3 + 21 + 20;
         // missing API: https://github.com/xtermjs/xterm.js/issues/702
         const realWidth = this.term._core._renderService.dimensions.css.cell.width;
-        const cols = Math.floor((width - padding) / realWidth);
+        const cols = Math.max(Math.floor((width - padding) / realWidth), 1);
         this.term.resize(cols, 24);
         client.resizeContainersTTY(this.props.con, this.state.sessionId, this.props.tty, cols, 24)
                 .catch(e => this.setState({ errorMessage: e.message }));
@@ -232,7 +231,6 @@ class ContainerTerminal extends React.Component {
         this.term.write('\x1b[31m disconnected \x1b[m\r\n');
         this.disconnectChannel();
         this.setState({ channel: null });
-        this.term.cursorHidden = true;
     }
 
     disconnectChannel() {
